@@ -1,0 +1,11 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-chat",
+  "api_keys": {
+    "deepseek": "replace-with-your-api-key",
+    "qwen": "",
+    "kimi": "",
+    "zhipu": ""
+  }
+}

@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -134,6 +135,10 @@ def build_llm_config(
         provider = "deepseek"
 
     preset = PROVIDER_PRESETS[provider]
+    provider_config = local_cfg.get(provider)
+    if not isinstance(provider_config, dict):
+        provider_config = {}
+    use_local_defaults = bool(prefer_local_provider and local_provider and provider == local_provider)
     api_keys = local_cfg.get("api_keys", {})
     if not isinstance(api_keys, dict):
         api_keys = {}
@@ -144,11 +149,15 @@ def build_llm_config(
         else os.environ.get(preset["env"], "")
         or str(api_keys.get(provider) or local_cfg.get("api_key") or "")
     )
+    local_base_url = str(local_cfg.get("base_url") or "") if use_local_defaults else ""
+    local_model = str(local_cfg.get("model") or "") if use_local_defaults else ""
+    resolved_base_url = base_url or str(provider_config.get("base_url") or "") or local_base_url or preset["base_url"]
+    resolved_model = model or str(provider_config.get("model") or "") or local_model or preset["model"]
 
     return {
         "provider": provider,
-        "base_url": (base_url or str(local_cfg.get("base_url") or preset["base_url"])).strip(),
-        "model": (model or str(local_cfg.get("model") or preset["model"])).strip(),
+        "base_url": str(resolved_base_url).strip(),
+        "model": str(resolved_model).strip(),
         "api_key": str(resolved_key or "").strip(),
         "config_path": str(llm_local_config_path()),
     }
@@ -202,6 +211,26 @@ def public_llm_config() -> dict:
 
 # ── 场状态 ────────────────────────────────────────────────────────────────────
 
+DATE_QUERY_RE = re.compile(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?")
+MONTH_DAY_QUERY_RE = re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})[号日]?")
+
+
+def vault_markdown_fingerprint(vault: Path) -> tuple[str, int]:
+    """Fingerprint markdown paths plus size/mtime so edits to existing notes trigger rescans."""
+    records: list[str] = []
+    for path in vault.rglob("*.md"):
+        try:
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            rel = str(path.relative_to(vault)) if path.is_relative_to(vault) else str(path)
+            records.append(f"{rel}|{stat.st_size}|{stat.st_mtime_ns}")
+        except OSError:
+            continue
+    records.sort()
+    return hashlib.md5("\n".join(records).encode("utf-8")).hexdigest(), len(records)
+
+
 class FieldState:
     """持久化的连续问题场状态：向量缓存 + LIF 电位 + 会话记忆"""
 
@@ -250,12 +279,10 @@ class FieldState:
         self.state_path.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def needs_rescan(self, vault: Path) -> bool:
-        """检查知识库是否有新文件"""
+        """检查知识库是否有新增、删除或修改过的 Markdown 文件。"""
         try:
-            md_files = list(vault.rglob("*.md"))
-            count = len(md_files)
-            h = hashlib.md5(str(sorted(str(f) for f in md_files)).encode()).hexdigest()
-            return h != self.vault_hash or count != self.note_count
+            h, _ = vault_markdown_fingerprint(vault)
+            return h != self.vault_hash
         except Exception:
             return True
 
@@ -606,6 +633,81 @@ def extract_json(text: str) -> dict:
 
 # ── 知识库扫描（首次 or 增量）────────────────────────────────────────────────
 
+def target_dates_from_query(query: str, today: date) -> list[date]:
+    dates: dict[str, date] = {}
+    lowered = query.lower()
+    if "今天" in query or "今日" in query or "today" in lowered:
+        dates[today.isoformat()] = today
+    if "昨天" in query or "昨日" in query or "yesterday" in lowered:
+        from datetime import timedelta
+        day = today - timedelta(days=1)
+        dates[day.isoformat()] = day
+    if "前天" in query:
+        from datetime import timedelta
+        day = today - timedelta(days=2)
+        dates[day.isoformat()] = day
+    for match in DATE_QUERY_RE.finditer(query):
+        try:
+            day = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            dates[day.isoformat()] = day
+        except ValueError:
+            continue
+    for match in MONTH_DAY_QUERY_RE.finditer(query):
+        try:
+            day = date(today.year, int(match.group(1)), int(match.group(2)))
+            dates[day.isoformat()] = day
+        except ValueError:
+            continue
+    return list(dates.values())
+
+
+def note_excerpt(text: str, limit: int = 7000) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    head = max(1200, limit // 2)
+    tail = max(1200, limit - head)
+    return text[:head].rstrip() + "\n\n...[中间省略]...\n\n" + text[-tail:].lstrip()
+
+
+def date_note_context(query: str, vault: Path, today: date) -> str:
+    target_dates = set(target_dates_from_query(query, today))
+    if not target_dates:
+        return ""
+    sys.path.insert(0, str(Path(__file__).parent))
+    import continuous_problem_field as cpf
+
+    sections: list[str] = []
+    for path in sorted(vault.rglob("*.md")):
+        if not path.is_file() or cpf.ignored_path(path):
+            continue
+        try:
+            day = cpf.note_day(path)
+        except OSError:
+            continue
+        if day not in target_dates:
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rel = str(path.relative_to(vault)) if path.is_relative_to(vault) else str(path)
+        stat = path.stat()
+        cleaned = cpf.normalize_text(raw)
+        sections.append(
+            "【按日期直接读取】\n"
+            f"- 日期: {day.isoformat()}\n"
+            f"- 文件: {rel}\n"
+            f"- 修改时间: {datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"- 字数: {len(cleaned)}\n"
+            f"- 内容摘录:\n{note_excerpt(cleaned)}"
+        )
+    if not sections:
+        requested = ", ".join(day.isoformat() for day in sorted(target_dates))
+        return f"【按日期直接读取】没有找到日期为 {requested} 的 Markdown 笔记。"
+    return "\n\n".join(sections[:3])
+
+
 def scan_vault(vault: Path):
     """扫描知识库，序列化向量存入 FieldState"""
     STATE.status = "scanning"
@@ -637,8 +739,7 @@ def scan_vault(vault: Path):
                 "text_len": len(n.text),
             })
 
-        md_files = list(vault.rglob("*.md"))
-        h = hashlib.md5(str(sorted(str(f) for f in md_files)).encode()).hexdigest()
+        h, _ = vault_markdown_fingerprint(vault)
 
         with STATE.lock:
             STATE.field.vault_hash   = h
@@ -2224,7 +2325,7 @@ class Handler(BaseHTTPRequestHandler):
             STATE.status = "thinking"
             STATE.last_query = query
 
-            if not STATE.field.note_vectors:
+            if not STATE.field.note_vectors or STATE.field.needs_rescan(STATE.vault):
                 scan_vault(STATE.vault)
 
             try:
@@ -2268,18 +2369,51 @@ class Handler(BaseHTTPRequestHandler):
                 for i, hit in enumerate(hits[:5], 1):
                     snippets.append(f"{i}. [{hit.note.title}] 相似={hit.semantic:.3f}\n   {hit.note.snippet}")
                 evidence_text = "\n".join(snippets) if snippets else "（未找到相关证据，将基于问题本身讨论）"
+                direct_date_context = date_note_context(query, STATE.vault, today)
+                has_direct_date_context = bool(direct_date_context)
+                if direct_date_context:
+                    evidence_text = direct_date_context + "\n\n【连续问题场命中】\n" + evidence_text
 
-                # 检索历史精华结论，注入证据（比原始 vault 证据权重高）
+                # 检索历史精华结论。日期直读请求中，原文证据必须高于历史结论。
                 import continuous_problem_field as cpf
                 query_vec      = cpf.vectorize(query)
                 conclusions_ctx = _build_conclusions_context(query_vec)
-                if conclusions_ctx:
+                if conclusions_ctx and has_direct_date_context:
+                    evidence_text = (
+                        evidence_text
+                        + "\n\n【历史结论（仅低优先级参考；如果与日期原文冲突，必须忽略）】\n"
+                        + conclusions_ctx
+                    )
+                elif conclusions_ctx:
                     evidence_text = conclusions_ctx + "\n\n【知识库证据（原始）】\n" + evidence_text
 
                 voltage_info  = f"V={v:.3f} fast={v_fast:.3f} slow={v_slow:.3f} θ={threshold} {'⚡SPIKE' if spiked else ''}"
 
                 param_changes = []
-                if debate_mode:
+                if has_direct_date_context:
+                    system_p = {"role": "system", "content": (
+                        "你是 LIF-Memory 的日期日志直读器。你的任务是读取用户指定日期的 Markdown 日志，而不是自由联想。\n"
+                        "硬规则：\n"
+                        "1. 以【按日期直接读取】中的文件、日期、修改时间、内容摘录为最高优先级证据。\n"
+                        "2. 【连续问题场命中】和【历史结论】只能作为低优先级背景，不能覆盖日期原文。\n"
+                        "3. 如果某个判断不能从日期原文摘录中看出，必须标注“原文证据不足”，不要编造。\n"
+                        "4. 不要复述旧会话里的接口、总线、零件优秀等结论，除非日期原文摘录中明确出现。\n"
+                        "5. 回答要先说明你实际读取到的文件和日期，再总结主要内容和近期状态。"
+                    )}
+                    user_c = (
+                        f"【查询】{query}\n【场状态】{voltage_info}\n\n"
+                        f"【证据】\n{evidence_text}\n\n"
+                        "请严格基于指定日期日志原文回答：\n"
+                        "1. 这一天日志主要写了什么。\n"
+                        "2. 它反映出用户最近的真实状态。\n"
+                        "3. 哪些只是历史结论或低优先级联想，不能当作当天原文。"
+                    )
+                    reply = call_llm([system_p, {"role": "user", "content": user_c}])
+                    STATE.field.push_llm("user", f"[日期直读] 问题：{query}\n证据：{direct_date_context[:700]}")
+                    STATE.field.push_llm("assistant", reply[:1200])
+                    STATE.add_msg("user", query)
+                    STATE.add_msg("assistant", reply, "direct-date")
+                elif debate_mode:
                     # 多智能体辩论模式
                     reply, debate_rounds, delta = run_debate(
                         query, evidence_text, STATE.field.llm_history[-16:]

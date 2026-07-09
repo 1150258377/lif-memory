@@ -2,6 +2,25 @@
 
 LIF-Memory 是一个面向 Obsidian 笔记的本地记忆场系统。它把分散的 Markdown 笔记转换成可追溯的语义场，让长期问题在 LIF 电压中持续积累，并在证据足够时触发 spike，提醒你重新处理真正重要的问题。
 
+快速开始见 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)，总架构说明见 [`docs/SYSTEM_ARCHITECTURE.md`](docs/SYSTEM_ARCHITECTURE.md)，贡献说明见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+## 最短运行路径
+
+```powershell
+git clone https://github.com/1150258377/lif-memory.git
+cd lif-memory
+python -m pip install -r requirements.txt
+.\scripts\run_web.ps1 -Vault "C:\path\to\your\obsidian-vault"
+```
+
+打开：
+
+```text
+http://127.0.0.1:7860
+```
+
+`C:\path\to\your\obsidian-vault` 必须换成你自己的真实 Obsidian vault 路径。项目代码可以上传 GitHub，但 `lif_*.json`、`config/*.local.json` 和私人笔记不会上传。
+
 它不是普通的笔记摘要工具，也不是单纯的向量数据库封装。当前主线是：
 
 ```text

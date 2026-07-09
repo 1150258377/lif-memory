@@ -1,0 +1,8 @@
+# LIF-Memory runs with the Python standard library by default.
+# Tested with Python 3.11+.
+#
+# Optional local dense embedding support is intentionally not installed by
+# default. If you want local BGE/FlagEmbedding embeddings, install the
+# relevant packages separately for your environment, for example:
+# sentence-transformers
+# FlagEmbedding

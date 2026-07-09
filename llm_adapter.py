@@ -113,7 +113,12 @@ def config_from_args(args: argparse.Namespace) -> LLMConfig:
     if not isinstance(provider_config, dict):
         provider_config = {}
     use_local_default_model = not provider_arg or provider == local_config.get("provider")
-    base_url = str(args.llm_base_url or provider_config.get("base_url") or local_config.get("base_url") or preset.get("base_url", "")).rstrip("/")
+    base_url = str(
+        args.llm_base_url
+        or provider_config.get("base_url")
+        or (local_config.get("base_url") if use_local_default_model else None)
+        or preset.get("base_url", "")
+    ).rstrip("/")
     model = str(
         args.llm_model
         or provider_config.get("model")
